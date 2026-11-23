@@ -10,8 +10,7 @@ import { applyRouteLocale, getLanguageName } from '@/i18n/server'
 import { getWordListLabels } from '@/lib/wordListLabels'
 import { config } from '@/lib/config'
 import { NotFoundError, UnsupportedLanguageError } from '@/lib/errors'
-import { supportedLanguageCodes } from '@/lib/languages'
-import { getMorphemeBySlug, listMorphemes } from '@/lib/services/morphemeService'
+import { getMorphemeBySlug } from '@/lib/services/morphemeService'
 import { listWordFilterOptions, listWords } from '@/lib/services/wordService'
 import { getPublicSupabase } from '@/lib/supabase/server'
 import { morphemeLabelText } from '@/lib/utils/homograph'
@@ -36,15 +35,11 @@ async function loadMorphemeOrNotFound(language: string, slug: string, explainLan
   }
 }
 
-export async function generateStaticParams() {
-  const db = getPublicSupabase()
-  const groups = await Promise.all(
-    supportedLanguageCodes.map(async (lang) => ({
-      lang,
-      items: await listMorphemes(db, lang, 'en'),
-    })),
-  )
-  return groups.flatMap(({ lang, items }) => items.map((item) => ({ lang, root: item.slug })))
+// Thousands of word parts in every page language are too many to render during a build: the
+// database times out under the load. Each page renders on its first visit and is then cached for
+// `revalidate` seconds.
+export function generateStaticParams() {
+  return []
 }
 
 export async function generateMetadata({ params }: RootPageProps): Promise<Metadata> {
