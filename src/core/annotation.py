@@ -37,7 +37,7 @@ from utils.runtime import Cache, RunSummary, get_logger, read_prompt, setup_logg
 
 if TYPE_CHECKING:
     from spacy.language import Language
-    from spacy.tokens import Doc
+    from spacy.tokens import Doc, Token
 
 PROMPT = "token_glosses_v3"
 # The same request that also asks for the dictionary form and kind of words without an entry.
@@ -89,6 +89,23 @@ _MODAL_FORMS: dict[str, str] = {
     for form in forms.split()
 }
 _LEMMA_FIXES: dict[str, dict[str, str]] = {"de": _MODAL_FORMS}
+# Object pronouns spaCy takes back to the subject pronoun (me as yo, se as él). The vocabulary lists
+# them as words of their own, so they keep their spelling.
+_OBJECT_PRONOUNS: dict[str, frozenset[str]] = {
+    "es": frozenset({"me", "te", "se", "nos", "os", "lo", "la", "los", "las", "le", "les"}),
+    "pt": frozenset({"me", "te", "se", "nos", "vos", "lhe", "lhes"}),
+}
+# A reflexive pronoun written onto the verb, matched without accents: an infinitive or gerund in
+# Spanish (levantarme, poniéndose, ponérselo), any form after a hyphen in Portuguese (chama-se).
+_ATTACHED_REFLEXIVE: dict[str, re.Pattern[str]] = {
+    "es": re.compile(r"(?:r|ndo)(?:me|te|se|nos|os)(?:lo|la|los|las|le|les)?$"),
+    "pt": re.compile(r"-(?:me|te|se|nos|vos)$"),
+}
+# The pronouns that make a verb reflexive: "se llama" is llamarse, "me chamo" is chamar-se.
+_REFLEXIVE_PRONOUNS: dict[str, frozenset[str]] = {
+    "es": frozenset({"me", "te", "se", "nos", "os"}),
+    "pt": frozenset({"me", "te", "se", "nos", "vos"}),
+}
 
 
 def lexicon_key(word: str) -> str:
@@ -98,7 +115,12 @@ def lexicon_key(word: str) -> str:
 
 class Lexicon:
     def __init__(self, entries: Iterable[LexiconEntry], profile: LanguageProfile) -> None:
+        self.code = profile.code
         self.lemma_fixes = _LEMMA_FIXES.get(profile.code, {})
+        self.object_pronouns = _OBJECT_PRONOUNS.get(profile.code, frozenset())
+        self.reflexive_pronouns = _REFLEXIVE_PRONOUNS.get(profile.code, frozenset())
+        # German capitalizes every noun, so a capital says nothing about a name there.
+        self.capital_marks_name = profile.code != "de"
         self.reflexive_ending = profile.reflexive_ending
         self.variants = VARIANTS.get(profile.code)
         self.by_key: dict[str, list[LexiconEntry]] = defaultdict(list)
@@ -138,7 +160,27 @@ class Lexicon:
     def match(self, lemma: str, surface: str, pos: str) -> tuple[str, list[LexiconEntry], bool]:
         """The lemma to store, its entries, and whether the entry is certain enough to take its
         meaning without asking the model."""
+        found = self._match(lemma, surface, pos)
+        # A verb written together with its reflexive pronoun is the reflexive entry when the
+        # vocabulary has one: levantarme is levantarse, chama-se is chamar-se.
+        pattern = _ATTACHED_REFLEXIVE.get(self.code)
+        if (
+            pattern is not None
+            and self.reflexive_ending
+            and pos in {"VERB", "AUX"}
+            and found[1]
+            and pattern.search(strip_accents(surface.lower()))
+        ):
+            plain = _LEAD.sub("", found[1][0].word)
+            reflexive = self.find(plain + self.reflexive_ending, pos)
+            if reflexive:
+                return reflexive[0].word, reflexive, found[2]
+        return found
+
+    def _match(self, lemma: str, surface: str, pos: str) -> tuple[str, list[LexiconEntry], bool]:
         lemma = self.lemma_fixes.get(surface.lower(), lemma)
+        if pos == "PRON" and surface.lower() in self.object_pronouns:
+            lemma = surface.lower()
         entries = self.find(lemma, pos)
         if entries:
             return lemma, entries, True
@@ -229,25 +271,92 @@ def parse(nlp: "Language", sentence: str) -> "Doc":
     return retry
 
 
+# The person a reflexive pronoun stands for, to check it against its verb: "se lo di" is dar
+# with the pronoun se for le, not darse, because di is first person.
+_REFLEXIVE_PERSON = {
+    "me": ("1", "Sing"),
+    "te": ("2", "Sing"),
+    "se": ("3", None),
+    "nos": ("1", "Plur"),
+    "os": ("2", "Plur"),
+    "vos": ("2", "Plur"),
+}
+
+
+def _reflexive_verbs(
+    doc: "Doc", lexicon: Lexicon
+) -> dict[int, tuple[str, list[LexiconEntry], bool]]:
+    """A verb and its reflexive pronoun, both taken as the reflexive entry when the vocabulary
+    lists one and the pronoun stands for the verb's subject: "me levanto" is levantarse."""
+    if not lexicon.reflexive_ending or not lexicon.reflexive_pronouns:
+        return {}
+    joined: dict[int, tuple[str, list[LexiconEntry], bool]] = {}
+    for token in doc:
+        pronoun = token.text.lower()
+        verb = token.head
+        if (
+            token.pos_ != "PRON"
+            or pronoun not in lexicon.reflexive_pronouns
+            or verb.pos_ not in {"VERB", "AUX"}
+            or verb.i == token.i
+        ):
+            continue
+        person, number = _REFLEXIVE_PERSON[pronoun]
+        # A participle or an infinitive takes its person from its auxiliary: "me he caído",
+        # "me voy a levantar".
+        finite = next(
+            (word for word in (verb, *verb.children) if word.morph.get("Person", [])), verb
+        )
+        verb_person = finite.morph.get("Person", [])
+        verb_number = finite.morph.get("Number", [])
+        if verb_person and verb_person != [person]:
+            continue
+        if number and verb_number and verb_number != [number]:
+            continue
+        plain, _entries, _certain = lexicon.match(verb.lemma_, verb.text, verb.pos_)
+        entries = lexicon.find(plain + lexicon.reflexive_ending, "VERB")
+        if not entries:
+            continue
+        # An infinitive has no person to check the pronoun against, so the model picks.
+        certain = bool(verb_person)
+        joined[token.i] = joined[verb.i] = (entries[0].word, entries, certain)
+    return joined
+
+
+def _is_name(token: "Token", lexicon: Lexicon) -> bool:
+    """A name written with a capital inside the sentence, in a language that writes its common
+    nouns in lowercase."""
+    return (
+        lexicon.capital_marks_name
+        and token.pos_ == "PROPN"
+        and not token.is_sent_start
+        and token.text[:1].isupper()
+    )
+
+
 def tokenize(nlp: "Language", lexicon: Lexicon, sentence: str) -> list[ExampleToken]:
     doc = parse(nlp, sentence)
     # A separated prefix and its verb both belong to the joined verb: "an" + "rufen" is anrufen.
-    joined: dict[int, tuple[str, list[LexiconEntry]]] = {}
+    joined: dict[int, tuple[str, list[LexiconEntry], bool]] = {}
     for token in doc:
         if token.dep_ != "svp" or token.head.pos_ not in {"VERB", "AUX"}:
             continue
         lemma = token.lemma_.lower() + token.head.lemma_.lower()
         entries = lexicon.find(lemma, "VERB")
         if entries:
-            joined[token.i] = joined[token.head.i] = (lemma, entries)
+            joined[token.i] = joined[token.head.i] = (lemma, entries, True)
+    joined.update(_reflexive_verbs(doc, lexicon))
 
     tokens: list[ExampleToken] = []
     for token in doc:
         if token.is_punct or token.is_space:
             continue
         if token.i in joined:
-            lemma, entries = joined[token.i]
-            certain = True
+            lemma, entries, certain = joined[token.i]
+        elif _is_name(token, lexicon):
+            # Rosa in "se llama Rosa" is a name, not the flower; Brasil is still its own entry.
+            entries = [entry for entry in lexicon.lookup(token.text) if entry.word[:1].isupper()]
+            lemma, certain = token.text, bool(entries)
         else:
             lemma, entries, certain = lexicon.match(token.lemma_, token.text, token.pos_)
         entry = entries[0] if entries else None
